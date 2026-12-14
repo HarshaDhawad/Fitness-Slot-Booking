@@ -7,7 +7,11 @@ const evidenceDir = path.resolve(__dirname, "../../test-evidence/e2e");
 
 async function screenshot(page, filename) {
   fs.mkdirSync(evidenceDir, { recursive: true });
-  await page.screenshot({ path: path.join(evidenceDir, filename), fullPage: true, animations: "disabled" });
+  await page.screenshot({
+    path: path.join(evidenceDir, filename),
+    fullPage: true,
+    animations: "disabled"
+  });
 }
 
 async function sessions(request) {
@@ -23,17 +27,31 @@ async function bookings(request, classId) {
   return response.json();
 }
 
-test("desktop: reserve, queue, view, cancel and promote the next member", async ({ page, request }) => {
+function kolkataDate(isoDate) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(new Date(isoDate));
+  const part = (type) => parts.find((item) => item.type === type).value;
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+test("desktop: reserve, queue, look up, filter, cancel and promote the next member", async ({ page, request }) => {
   await page.setViewportSize({ width: 1440, height: 1100 });
   await page.goto("/");
   await expect(page.getByRole("heading", { name: /a stronger routine starts here/i })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Book a class" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Your bookings" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Cancel a booking" })).toBeVisible();
+  await expect(page.getByLabel("Choose a class")).toBeEnabled();
   await screenshot(page, "01-desktop-home.png");
 
-  const yoga = (await sessions(request)).find(s =>
-    s.class_type === "Yoga" && s.capacity === 1 && new Date(s.date).getTime() - Date.now() > 3600000
+  const yoga = (await sessions(request)).find((session) =>
+    session.class_type === "Yoga" &&
+    session.capacity === 1 &&
+    new Date(session.date).getTime() - Date.now() > 60 * 60 * 1000
   );
   expect(yoga, "Expected a future Yoga session with capacity one").toBeTruthy();
 
@@ -59,29 +77,37 @@ test("desktop: reserve, queue, view, cancel and promote the next member", async 
   await expect(page.locator(".booking").first()).toContainText("E2E Primary Member");
   await screenshot(page, "03-booking-details.png");
 
+  await page.getByLabel("Class ID").fill("");
+  await page.getByLabel("Class date").fill(kolkataDate(yoga.date));
+  await page.getByRole("button", { name: "Find bookings" }).click();
+  await expect(page.locator(".booking")).toHaveCount(1);
+  await expect(page.locator(".booking").first()).toContainText("E2E Primary Member");
+  await screenshot(page, "04-filter-by-date.png");
+
   await page.getByLabel("Booking ID").fill(String(bookingId));
   await page.getByRole("button", { name: "Cancel reservation" }).click();
   await expect(page.locator("#cancel").getByRole("status"))
     .toContainText("Booking cancelled and the next waitlisted person was promoted.");
+  await screenshot(page, "05-cancellation-confirmed.png");
 
   records = await bookings(request, yoga.id);
   expect(records).toHaveLength(1);
   expect(records[0].name).toBe("E2E Waitlist Member");
-  const updated = (await sessions(request)).find(s => s.id === yoga.id);
+  const updated = (await sessions(request)).find((session) => session.id === yoga.id);
   expect(updated.booked_slots).toBe(1);
   expect(updated.waiting_list).toEqual([]);
 
   await page.getByLabel("Class ID").fill(String(yoga.id));
   await page.getByRole("button", { name: "Find bookings" }).click();
   await expect(page.locator(".booking")).toContainText("E2E Waitlist Member");
-  await screenshot(page, "04-waitlist-promotion.png");
+  await screenshot(page, "06-waitlist-promotion.png");
 });
 
 test("near-start cancellation is rejected in the UI", async ({ page, request }) => {
   await page.goto("/");
-  const soon = (await sessions(request)).find(s => {
-    const remaining = new Date(s.date).getTime() - Date.now();
-    return s.class_type === "Yoga" && remaining > 0 && remaining <= 30 * 60 * 1000;
+  const soon = (await sessions(request)).find((session) => {
+    const remaining = new Date(session.date).getTime() - Date.now();
+    return session.class_type === "Yoga" && remaining > 0 && remaining <= 30 * 60 * 1000;
   });
   expect(soon, "Expected a Yoga session starting within 30 minutes").toBeTruthy();
 
@@ -96,26 +122,35 @@ test("near-start cancellation is rejected in the UI", async ({ page, request }) 
   await page.getByRole("button", { name: "Cancel reservation" }).click();
   await expect(page.locator("#cancel").getByRole("status"))
     .toContainText("Bookings cannot be cancelled within 30 minutes of class start.");
-  await screenshot(page, "05-cancellation-window.png");
+  await screenshot(page, "07-cancellation-window.png");
 });
 
 test("mobile: single-column layout renders at 390px", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
   await expect(page.getByRole("heading", { name: /a stronger routine starts here/i })).toBeVisible();
-  const columns = await page.locator(".grid").evaluate(el =>
-    getComputedStyle(el).gridTemplateColumns.split(" ").length
+  await expect(page.getByLabel("Choose a class")).toBeEnabled();
+  const columns = await page.locator(".grid").evaluate((element) =>
+    getComputedStyle(element).gridTemplateColumns.split(" ").length
   );
   expect(columns).toBe(1);
-  await screenshot(page, "06-mobile-home.png");
+  await screenshot(page, "08-mobile-home.png");
 });
 
 test("API rejects malformed filters and invalid booking/cancellation identifiers", async ({ request }) => {
   expect((await request.get(`${API}/api/list/?class_type=Pilates`)).status()).toBe(400);
   expect((await request.get(`${API}/api/list/?date=not-a-date`)).status()).toBe(400);
-  expect((await request.post(`${API}/api/book/`, { data: { name: "Invalid ID", class_id: "bad" } })).status()).toBe(400);
-  expect((await request.post(`${API}/api/book/`, { data: { name: " ", class_id: 1 } })).status()).toBe(400);
-  expect((await request.post(`${API}/api/book/`, { data: { name: "Missing class", class_id: 999999 } })).status()).toBe(404);
+  expect((await request.post(`${API}/api/book/`, {
+    data: { name: "Invalid ID", class_id: "bad" }
+  })).status()).toBe(400);
+  expect((await request.post(`${API}/api/book/`, {
+    data: { name: " ", class_id: 1 }
+  })).status()).toBe(400);
+  expect((await request.post(`${API}/api/book/`, {
+    data: { name: "Missing class", class_id: 999999 }
+  })).status()).toBe(404);
   expect((await request.get(`${API}/api/booking-details/?class_id=invalid`)).status()).toBe(400);
-  expect((await request.post(`${API}/api/cancel/`, { data: { booking_id: 999999 } })).status()).toBe(404);
+  expect((await request.post(`${API}/api/cancel/`, {
+    data: { booking_id: 999999 }
+  })).status()).toBe(404);
 });
