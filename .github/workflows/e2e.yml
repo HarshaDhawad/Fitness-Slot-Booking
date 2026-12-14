@@ -91,7 +91,6 @@ jobs:
         env:
           CI: "true"
           BROWSER: "none"
-          HOST: "127.0.0.1"
         run: |
           nohup npm start > ../frontend.log 2>&1 &
           echo $! > ../frontend.pid
