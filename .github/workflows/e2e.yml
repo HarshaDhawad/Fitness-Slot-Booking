@@ -1,0 +1,138 @@
+name: E2E Browser Tests
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  browser-e2e:
+    name: Browser E2E (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out the pull request branch
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package.json
+
+      - name: Install backend dependencies
+        run: python -m pip install -r backend/requirements.txt
+
+      - name: Install frontend and browser-test dependencies
+        working-directory: frontend
+        run: npm install --no-audit --no-fund
+
+      - name: Install Chromium for Playwright
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Apply migrations and seed disposable E2E data
+        working-directory: backend
+        env:
+          DJANGO_SECRET_KEY: e2e-only-not-a-production-secret
+          DJANGO_DEBUG: "True"
+        run: |
+          python manage.py migrate --noinput
+          python manage.py shell <<'PY'
+          from datetime import timedelta
+          from django.utils import timezone
+          from classes.models import Class
+
+          now = timezone.now()
+          Class.objects.all().delete()
+          Class.objects.create(class_type="Yoga", date=now + timedelta(minutes=20), capacity=2)
+          Class.objects.create(class_type="Yoga", date=now + timedelta(days=2), capacity=1)
+          Class.objects.create(class_type="Gym", date=now + timedelta(days=3), capacity=5)
+          Class.objects.create(class_type="Dance", date=now + timedelta(days=4), capacity=2)
+          print("Seeded isolated E2E classes.")
+          PY
+
+      - name: Start Django API
+        working-directory: backend
+        env:
+          DJANGO_SECRET_KEY: e2e-only-not-a-production-secret
+          DJANGO_DEBUG: "True"
+        run: |
+          nohup python manage.py runserver 127.0.0.1:8000 > ../backend.log 2>&1 &
+          echo $! > ../backend.pid
+          for attempt in {1..45}; do
+            if curl --fail --silent http://127.0.0.1:8000/api/list/ > /dev/null; then
+              echo "Django API is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          cat ../backend.log
+          exit 1
+
+      - name: Start React frontend
+        working-directory: frontend
+        env:
+          CI: "true"
+          BROWSER: "none"
+        run: |
+          nohup npm start > ../frontend.log 2>&1 &
+          echo $! > ../frontend.pid
+          for attempt in {1..60}; do
+            if curl --fail --silent http://127.0.0.1:3000/ > /dev/null; then
+              echo "React frontend is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          cat ../frontend.log
+          exit 1
+
+      - name: Run browser and API end-to-end tests
+        working-directory: frontend
+        run: npm run test:e2e
+
+      - name: Upload screenshots and Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fitness-slot-booking-e2e-evidence
+          path: |
+            test-evidence/e2e/
+            frontend/playwright-report/
+            frontend/test-results/
+            backend.log
+            frontend.log
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Commit real browser screenshots to the PR branch
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A test-evidence/e2e/
+          if ! git diff --cached --quiet; then
+            git commit -m "test: attach real browser screenshots [skip ci]"
+            git push origin "HEAD:${HEAD_BRANCH}"
+          else
+            echo "No screenshot files were produced; no evidence commit was made."
+          fi
