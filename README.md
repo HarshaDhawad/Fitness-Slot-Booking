@@ -48,12 +48,12 @@ python manage.py migrate
 python manage.py createsuperuser
 python manage.py runserver
 ```
-The API runs at http://127.0.0.1:8000/. Sign in to Django admin at /admin/ and create class sessions before booking.
+The API runs at http://127.0.0.1:8000/. Sign in to Django admin at http://127.0.0.1:8000/admin/ and create class sessions before booking.
 
 ### 3. Frontend (second terminal)
 ```bash
 cd frontend
-npm ci
+npm install
 npm start
 ```
 Open http://localhost:3000. During local development, the React dev server proxies /api requests to Django.
